@@ -134,13 +134,9 @@ where
             .collect()
     }
 
-    /// Euclidian distance   
+    /// Euclidian distance
     fn vdist<U: Clone + Into<f64>>(self, v: &[U]) -> f64 {
-        self.iter()
-            .zip(v)
-            .map(|(xi, vi)| (xi.clone().into() - vi.clone().into()).powi(2))
-            .sum::<f64>()
-            .sqrt()
+        self.vdistsq(v).sqrt()
     }
 
     /// Weighted arithmetic mean of `self:&[T]`, scaled by `ws:&[U]`
@@ -169,12 +165,37 @@ where
             .sqrt()
     }
 
-    /// Euclidian distance squared  
+    /// Euclidian distance squared
     fn vdistsq<U: Clone + Into<f64>>(self, v: &[U]) -> f64 {
-        self.iter()
-            .zip(v)
-            .map(|(xi, vi)| (xi.clone().into() - vi.clone().into()).powi(2))
-            .sum::<f64>()
+        let n = self.len().min(v.len());
+        let (a, b) = (&self[..n], &v[..n]);
+        if n < 8 {
+            let mut sum = 0_f64;
+            for (xi, vi) in a.iter().zip(b) {
+                let d = xi.clone().into() - vi.clone().into();
+                sum += d * d;
+            }
+            return sum;
+        }
+        let (mut s0, mut s1, mut s2, mut s3) = (0_f64, 0_f64, 0_f64, 0_f64);
+        let (a_chunks, a_rem) = a.as_chunks::<4>();
+        let (b_chunks, b_rem) = b.as_chunks::<4>();
+        for (ax, bx) in a_chunks.iter().zip(b_chunks) {
+            let d0 = ax[0].clone().into() - bx[0].clone().into();
+            let d1 = ax[1].clone().into() - bx[1].clone().into();
+            let d2 = ax[2].clone().into() - bx[2].clone().into();
+            let d3 = ax[3].clone().into() - bx[3].clone().into();
+            s0 += d0 * d0;
+            s1 += d1 * d1;
+            s2 += d2 * d2;
+            s3 += d3 * d3;
+        }
+        let mut sum = (s0 + s1) + (s2 + s3);
+        for (xi, vi) in a_rem.iter().zip(b_rem) {
+            let d = xi.clone().into() - vi.clone().into();
+            sum += d * d;
+        }
+        sum
     }
 
     /// cityblock distance
