@@ -5,6 +5,110 @@ use rayon::prelude::*;
 
 const CHUNKSLN: usize = 100;
 
+/// Accumulate a slice of points into `acc`, blocking 4 equal-length rows per step
+/// to cut accumulator traffic while preserving exact left-to-right addition order.
+fn sumv_accumulate<T: Clone + Into<f64>>(points: &[Vec<T>], acc: &mut [f64]) {
+    let d = acc.len();
+    let (chunks, rem) = points.as_chunks::<4>();
+    for [p0, p1, p2, p3] in chunks {
+        if p0.len() == d && p1.len() == d && p2.len() == d && p3.len() == d {
+            let (s0, s1, s2, s3) = (&p0[..d], &p1[..d], &p2[..d], &p3[..d]);
+            for j in 0..d {
+                let mut sum = acc[j];
+                sum += s0[j].clone().into();
+                sum += s1[j].clone().into();
+                sum += s2[j].clone().into();
+                sum += s3[j].clone().into();
+                acc[j] = sum;
+            }
+        } else {
+            for v in [p0, p1, p2, p3] {
+                for (a, vi) in acc.iter_mut().zip(v) {
+                    *a += vi.clone().into();
+                }
+            }
+        }
+    }
+    for v in rem {
+        for (a, vi) in acc.iter_mut().zip(v) {
+            *a += vi.clone().into();
+        }
+    }
+}
+
+#[inline]
+fn bettergm_point<T: Clone + Into<f64>>(p: &[T], g: &[f64], nextg: &mut [f64], recsum: &mut f64) {
+    let mag: f64 = p
+        .iter()
+        .zip(g)
+        .map(|(vi, gi)| -> f64 { (vi.clone().into() - *gi).powi(2) })
+        .sum();
+    if mag > 0_f64 {
+        let rec = 1.0_f64 / mag.sqrt();
+        for (vi, gi) in p.iter().zip(nextg.iter_mut()) {
+            *gi += vi.clone().into() * rec;
+        }
+        *recsum += rec;
+    }
+}
+
+/// Accumulate weighted points for one geometric median iteration, blocking 4
+/// equal-length rows per step to reuse `g` and `nextg` loads while preserving
+/// exact per-point distance and per-coordinate addition order.
+fn bettergm_accumulate<T: Clone + Into<f64>>(
+    points: &[Vec<T>],
+    g: &[f64],
+    nextg: &mut [f64],
+) -> f64 {
+    let d = nextg.len();
+    let mut recsum = 0_f64;
+    let (chunks, rem) = points.as_chunks::<4>();
+    for [p0, p1, p2, p3] in chunks {
+        if p0.len() == d && p1.len() == d && p2.len() == d && p3.len() == d && g.len() == d {
+            let (s0, s1, s2, s3) = (&p0[..d], &p1[..d], &p2[..d], &p3[..d]);
+            let g_sl = &g[..d];
+            let (mut m0, mut m1, mut m2, mut m3) = (0_f64, 0_f64, 0_f64, 0_f64);
+            for j in 0..d {
+                let gj = g_sl[j];
+                let d0 = s0[j].clone().into() - gj;
+                let d1 = s1[j].clone().into() - gj;
+                let d2 = s2[j].clone().into() - gj;
+                let d3 = s3[j].clone().into() - gj;
+                m0 += d0 * d0;
+                m1 += d1 * d1;
+                m2 += d2 * d2;
+                m3 += d3 * d3;
+            }
+            if m0 > 0_f64 && m1 > 0_f64 && m2 > 0_f64 && m3 > 0_f64 {
+                let r0 = 1.0_f64 / m0.sqrt();
+                let r1 = 1.0_f64 / m1.sqrt();
+                let r2 = 1.0_f64 / m2.sqrt();
+                let r3 = 1.0_f64 / m3.sqrt();
+                for j in 0..d {
+                    let mut acc = nextg[j];
+                    acc += s0[j].clone().into() * r0;
+                    acc += s1[j].clone().into() * r1;
+                    acc += s2[j].clone().into() * r2;
+                    acc += s3[j].clone().into() * r3;
+                    nextg[j] = acc;
+                }
+                recsum += r0;
+                recsum += r1;
+                recsum += r2;
+                recsum += r3;
+                continue;
+            }
+        }
+        for p in [p0, p1, p2, p3] {
+            bettergm_point(p, g, nextg, &mut recsum);
+        }
+    }
+    for p in rem {
+        bettergm_point(p, g, nextg, &mut recsum);
+    }
+    recsum
+}
+
 impl<T> VecVec<T> for &[Vec<T>]
 where
     T: Clone + PartialOrd + Sync + Into<f64>,
@@ -189,27 +293,25 @@ where
     /// Sum of nd points (or vectors)
     fn sumv(self) -> Vec<f64> {
         let mut resvec = vec![0_f64; self[0].len()];
-        for v in self {
-            resvec.mutvadd(v)
-        }
+        sumv_accumulate(self, &mut resvec);
         resvec
     }
 
     /// acentroid = multidimensional arithmetic mean
     fn acentroid(self) -> Vec<f64> {
-        self.sumv().smult(1. / (self.len() as f64))
+        let mut res = self.sumv();
+        res.mutsmult(1. / (self.len() as f64));
+        res
     }
 
     /// multithreaded acentroid = multidimensional arithmetic mean
     fn par_acentroid(self) -> Vec<f64> {
-        let sumvec = self
+        let mut sumvec = self
             .par_chunks(CHUNKSLN)
             .fold(
                 || vec![0_f64; self[0].len()],
                 |mut vecsum: Vec<f64>, s| {
-                    for p in s {
-                        vecsum.mutvadd(p);
-                    }
+                    sumv_accumulate(s, &mut vecsum);
                     vecsum
                 },
             )
@@ -220,7 +322,8 @@ where
                     finalsum
                 },
             );
-        sumvec.smult(1. / (self.len() as f64))
+        sumvec.mutsmult(1. / (self.len() as f64));
+        sumvec
     }
 
     /// gcentroid = multidimensional geometric mean
@@ -451,27 +554,8 @@ where
     /// finds better median and the sum of its reciprocal distances.
     /// This is the core step of iterative geometric median computation.
     fn bettergm(self, g: &[f64]) -> (f64, Vec<f64>) {
-        // vector iteration till accuracy eps is exceeded
-        let mut recsum = 0_f64;
         let mut nextg = vec![0_f64; self[0].len()];
-        for p in self {
-            // |p-g| done in-place for speed. Could have simply called p.vdist(g)
-            let mag: f64 = p //.vdist(g);
-                .iter()
-                .zip(g)
-                .map(|(vi, gi)| -> f64 { (vi.clone().into() - *gi).powi(2) })
-                .sum();
-            if mag > 0_f64 {
-                // reciprocal of distance (scalar)
-                let rec = 1.0_f64 / (mag.sqrt());
-                //nextg by components
-                for (vi, gi) in p.iter().zip(&mut nextg) {
-                    *gi += vi.clone().into() * rec
-                }
-                // add the scaling reciprocal
-                recsum += rec;
-            };
-        }
+        let recsum = bettergm_accumulate(self, g, &mut nextg);
         if recsum > 0_f64 {
             for gi in &mut nextg {
                 *gi /= recsum
@@ -489,13 +573,25 @@ where
     /// The sum of reciprocals is increasing and convergent, so is used as a termination condition.
     fn gmedian(self, eps: f64) -> Vec<f64> {
         let mut g = self.acentroid(); // start iterating from the mean  or vec![0_f64; self[0].len()];
+        let mut nextg = vec![0_f64; self[0].len()];
         let mut recsum = 0_f64;
-        let (mut nextrecsum, mut nextg) = self.bettergm(&g);
+        let mut nextrecsum = bettergm_accumulate(self, &g, &mut nextg);
+        if nextrecsum > 0_f64 {
+            for gi in &mut nextg {
+                *gi /= nextrecsum;
+            }
+        }
         while (nextrecsum - recsum).abs() >= eps {
             // vector iteration till accuracy eps is exceeded
             recsum = nextrecsum;
-            g = nextg;
-            (nextrecsum, nextg) = self.bettergm(&g);
+            std::mem::swap(&mut g, &mut nextg);
+            nextg.fill(0_f64);
+            nextrecsum = bettergm_accumulate(self, &g, &mut nextg);
+            if nextrecsum > 0_f64 {
+                for gi in &mut nextg {
+                    *gi /= nextrecsum;
+                }
+            }
         } // termination
         nextg
     }
@@ -510,24 +606,7 @@ This is the core step of iterative geometric median computation."]
             .fold(
                 || (vec![0_f64; self[0].len()], 0_f64),
                 |mut pair: (Vec<f64>, f64), s: &[Vec<T>]| {
-                    for p in s {
-                        // |p-g| done in-place for speed. Could have simply called p.vdist(g)
-                        let mag: f64 = p //.vdist(g);
-                            .iter()
-                            .zip(g)
-                            .map(|(vi, gi)| -> f64 { (vi.clone().into() - *gi).powi(2) })
-                            .sum();
-                        if mag > 0_f64 {
-                            // reciprocal of distance (scalar)
-                            let rec = 1.0_f64 / (mag.sqrt());
-                            //nextg by components
-                            for (vi, gi) in p.iter().zip(&mut pair.0) {
-                                *gi += vi.clone().into() * rec
-                            }
-                            // add the scaling reciprocal
-                            pair.1 += rec;
-                        }
-                    }
+                    pair.1 += bettergm_accumulate(s, g, &mut pair.0);
                     pair
                 },
             )

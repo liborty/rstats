@@ -698,3 +698,153 @@ fn geometric_medians() -> Result<(), RE> {
     );
     Ok(())
 }
+
+#[test]
+fn gmedian_and_vdistsq_parity() -> Result<(), RE> {
+    fn ref_vdistsq(a: &[f64], b: &[f64]) -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| (x - y).powi(2))
+            .sum()
+    }
+
+    fn ref_bettergm(pts: &[Vec<f64>], g: &[f64]) -> (f64, Vec<f64>) {
+        let mut recsum = 0_f64;
+        let mut nextg = vec![0_f64; pts[0].len()];
+        for p in pts {
+            let mag = ref_vdistsq(p, g);
+            if mag > 0_f64 {
+                let rec = 1.0_f64 / mag.sqrt();
+                for (vi, gi) in p.iter().zip(&mut nextg) {
+                    *gi += *vi * rec;
+                }
+                recsum += rec;
+            }
+        }
+        if recsum > 0_f64 {
+            for gi in &mut nextg {
+                *gi /= recsum;
+            }
+        }
+        (recsum, nextg)
+    }
+
+    fn ref_gmedian(pts: &[Vec<f64>], eps: f64) -> Vec<f64> {
+        let d = pts[0].len();
+        let mut g = vec![0_f64; d];
+        for p in pts {
+            for (gi, &pi) in g.iter_mut().zip(p) {
+                *gi += pi;
+            }
+        }
+        let inv = 1.0 / (pts.len() as f64);
+        for gi in &mut g {
+            *gi *= inv;
+        }
+        let mut recsum = 0_f64;
+        let (mut nextrecsum, mut nextg) = ref_bettergm(pts, &g);
+        while (nextrecsum - recsum).abs() >= eps {
+            recsum = nextrecsum;
+            g = nextg;
+            (nextrecsum, nextg) = ref_bettergm(pts, &g);
+        }
+        nextg
+    }
+
+    // 1. vdistsq / vdist across short, threshold, multi-chunk, remainder, and mismatched lengths
+    for &len in &[0usize, 1, 2, 3, 4, 7, 8, 9, 10, 11, 15, 16, 17, 33, 129] {
+        let a: Vec<f64> = (0..len).map(|i| (i as f64) * 0.37 - 5.25).collect();
+        let b: Vec<f64> = (0..len).map(|i| -((i as f64) * 0.19) + 1.75).collect();
+        let expected = ref_vdistsq(&a, &b);
+        let got = a.vdistsq(&b);
+        let tol = 1e-12 * expected.max(1.0);
+        assert!(
+            (got - expected).abs() <= tol,
+            "vdistsq mismatch at len={len}: got={got} expected={expected}"
+        );
+        if len == 0 {
+            assert_eq!(got, 0.0, "empty vdistsq");
+        } else if len < 8 {
+            assert_eq!(got.to_bits(), expected.to_bits(), "short vdistsq len={len}");
+        }
+        let d_got = a.vdist(&b);
+        let d_exp = expected.sqrt();
+        assert!(
+            (d_got - d_exp).abs() <= 1e-12 * d_exp.max(1.0),
+            "vdist mismatch at len={len}"
+        );
+    }
+    // Mismatched slice lengths
+    let short: Vec<f64> = (0..10).map(|i| i as f64 * 0.5).collect();
+    let long: Vec<f64> = (0..17).map(|i| i as f64 * -0.25 + 2.0).collect();
+    assert!((short.vdistsq(&long) - ref_vdistsq(&short, &long)).abs() <= 1e-12);
+    assert!((long.vdistsq(&short) - ref_vdistsq(&long, &short)).abs() <= 1e-12);
+    // Generic integer types
+    let u1: Vec<u8> = (0..19u8).collect();
+    let u2: Vec<u8> = (0..19u8).map(|x| x * 2 + 1).collect();
+    let u_exp: f64 = u1.iter().zip(&u2).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum();
+    assert_eq!(u1.vdistsq(&u2), u_exp);
+
+    // 2. sumv, acentroid, bettergm, gmedian: exact parity across sizes (including remainders)
+    set_seeds(424242);
+    for &(n, d) in &[(1usize, 5usize), (3, 7), (4, 9), (7, 13), (17, 19), (64, 33)] {
+        let pts = ranvv_f64(n, d)?;
+        let g = pts.acentroid();
+        let (r_ref, b_ref) = ref_bettergm(&pts, &g);
+        let (r_got, b_got) = pts.bettergm(&g);
+        assert_eq!(r_got.to_bits(), r_ref.to_bits(), "bettergm recsum n={n} d={d}");
+        assert_eq!(b_got.len(), b_ref.len());
+        for (i, (&x, &y)) in b_got.iter().zip(&b_ref).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "bettergm[{i}] n={n} d={d}");
+        }
+        let gm_ref = ref_gmedian(&pts, 1e-6);
+        let gm_got = pts.gmedian(1e-6);
+        for (i, (&x, &y)) in gm_got.iter().zip(&gm_ref).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "gmedian[{i}] n={n} d={d}");
+        }
+    }
+
+    // 3. Coincident point inside a 4-point block (exercises mag <= 0.0 fallback)
+    let mut pts_coinc = ranvv_f64(9, 11)?;
+    let g_init = pts_coinc.acentroid();
+    pts_coinc[2] = g_init.clone();
+    let (r_ref, b_ref) = ref_bettergm(&pts_coinc, &g_init);
+    let (r_got, b_got) = pts_coinc.bettergm(&g_init);
+    assert_eq!(r_got.to_bits(), r_ref.to_bits());
+    for (i, (&x, &y)) in b_got.iter().zip(&b_ref).enumerate() {
+        assert_eq!(x.to_bits(), y.to_bits(), "coinc bettergm[{i}]");
+    }
+
+    // 4. Irregular row lengths inside a 4-point block (exercises length-mismatch fallback)
+    let pts_irreg = vec![
+        vec![1.0, 2.0, 3.0, 4.0],
+        vec![2.0, 1.0, 0.0],
+        vec![0.5, 1.5, 2.5, 3.5],
+        vec![-1.0, 0.0, 1.0, 2.0],
+        vec![3.0, 2.0, 1.0, 0.0],
+    ];
+    let g_irreg = vec![0.5, 0.5, 0.5, 0.5];
+    let (r_ref, b_ref) = ref_bettergm(&pts_irreg, &g_irreg);
+    let (r_got, b_got) = pts_irreg.bettergm(&g_irreg);
+    assert_eq!(r_got.to_bits(), r_ref.to_bits());
+    for (i, (&x, &y)) in b_got.iter().zip(&b_ref).enumerate() {
+        assert_eq!(x.to_bits(), y.to_bits(), "irreg bettergm[{i}]");
+    }
+    let s_got = pts_irreg.sumv();
+    assert_eq!(s_got, vec![5.5, 6.5, 7.5, 9.5]);
+
+    // 5. Parallel par_acentroid / par_gmedian agreement with serial
+    let pts_par = ranvv_f64(1050, 17)?;
+    let ac_s = pts_par.acentroid();
+    let ac_p = pts_par.par_acentroid();
+    for (&x, &y) in ac_s.iter().zip(&ac_p) {
+        assert!((x - y).abs() <= 1e-12, "par_acentroid mismatch");
+    }
+    let gm_s = pts_par.gmedian(1e-5);
+    let gm_p = pts_par.par_gmedian(1e-5);
+    for (&x, &y) in gm_s.iter().zip(&gm_p) {
+        assert!((x - y).abs() <= 1e-8, "par_gmedian mismatch");
+    }
+
+    Ok(())
+}
